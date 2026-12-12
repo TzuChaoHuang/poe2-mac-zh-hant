@@ -1,0 +1,1036 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { decompressUnsafe } from './lib/ooz-wasm/index.js';
+import { putTraditionalChineseInSegment } from './lib/csd.mjs';
+
+const japaneseSlot = 'Japanese';
+const gameApp = 'Path of Exile 2.app';
+const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
+const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.url));
+const stagingPrefix = '.poe2-zh-Hant-';
+const indexFile = '_.index.bin';
+const backupPrefix = 'Content.ggpk.before-zh-Hant-';
+const localeCode = /^[a-z]{2}(?:-[a-z0-9]{2,8}){0,2}$/i;
+
+const localeFolder = /(^|\/)(japanese|traditional chinese)(?=\/)/;
+const stableStringIds = new Set([
+  'baseitemtypes', 'passiveskills', 'mods', 'itemclasses', 'clientstrings', 'clientstrings2',
+  'activeskills', 'ascendancy', 'quest', 'questtrackergroup', 'mappins',
+  'completionnotifications', 'worldareas', 'endgamemapobjectives',
+].map(name => name + '.datcl64'));
+const questRowKeys = new Map([
+  ['queststates.datcl64', [[0, 20]]], // Quest reference and state order.
+  ['endgamemaps.datcl64', [[0, 16]]], // Unique WorldAreas reference.
+]);
+
+// All archive reads are synchronous. One handle is active at a time.
+let pack;
+let packLength;
+
+function withArchive(path, inspect) {
+  if (pack !== undefined) throw new Error('A GGPK file is already open');
+  const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const revision = fstatSync(handle, { bigint: true });
+    if (!revision.isFile() || revision.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`不支援的 GGPK 檔案 ${path}`);
+    }
+    pack = handle;
+    packLength = Number(revision.size);
+    return inspect(revision);
+  } finally {
+    closeSync(handle);
+    pack = undefined;
+    packLength = undefined;
+  }
+}
+
+function readPack(length, offset) {
+  if (!Number.isSafeInteger(length) || !Number.isSafeInteger(offset) || length < 0 || offset < 0 || offset + length > packLength) {
+    throw new Error(`GGPK record is outside the archive at offset ${offset}`);
+  }
+  const data = Buffer.allocUnsafe(length);
+  if (readSync(pack, data, 0, length, offset) !== length) {
+    throw new Error(`Short GGPK read at offset ${offset}`);
+  }
+  return data;
+}
+
+function readRecord(offset) {
+  const header = readPack(16, offset);
+  const kind = header.toString('ascii', 4, 8);
+  const nameLength = header.readUInt32LE(8);
+  if (!['PDIR', 'FILE'].includes(kind) || nameLength < 1 || nameLength > 1000) {
+    throw new Error(`Invalid GGPK record at offset ${offset}`);
+  }
+  const nameStart = offset + (kind === 'PDIR' ? 48 : 44);
+  const nameBytes = readPack(nameLength * 4, nameStart);
+  if (nameBytes.readUInt32LE(nameBytes.length - 4) !== 0) throw new Error('Unterminated GGPK record name');
+  const name = String.fromCodePoint(...Array.from({ length: nameLength - 1 }, (_, index) => nameBytes.readUInt32LE(index * 4)));
+  const dataOffset = nameStart + nameBytes.length;
+  const dataEnd = offset + header.readUInt32LE(0);
+  const childCount = kind === 'PDIR' ? header.readUInt32LE(12) : 0;
+  if (dataEnd < dataOffset || dataEnd > packLength || childCount * 12 > dataEnd - dataOffset) {
+    throw new Error(`Invalid GGPK record size for ${name}`);
+  }
+  return {
+    kind,
+    name,
+    offset,
+    dataOffset,
+    dataLength: dataEnd - dataOffset,
+    childCount,
+  };
+}
+
+function findChild(directory, name) {
+  if (directory.kind !== 'PDIR') throw new Error(`Expected a GGPK directory at ${directory.name}`);
+  const entries = readPack(directory.childCount * 12, directory.dataOffset);
+  for (let index = 0; index < directory.childCount; index++) {
+    const candidate = readRecord(Number(entries.readBigUInt64LE(index * 12 + 4)));
+    if (candidate.name.toLowerCase() === name.toLowerCase()) {
+      return { ...candidate, linkOffset: directory.dataOffset + index * 12 + 4 };
+    }
+  }
+  throw new Error(`Could not find ${name} within ${directory.name}`);
+}
+
+function decodeBundle(read) {
+  const header = read(60, 0);
+  const fullSize = header.readUInt32LE(0);
+  const packedSize = header.readUInt32LE(4);
+  const chunkCount = header.readUInt32LE(36);
+  const chunkSize = header.readUInt32LE(40);
+  const packedStart = 60 + chunkCount * 4;
+  if (chunkSize === 0 || chunkCount !== Math.ceil(fullSize / chunkSize) || packedStart !== 12 + header.readUInt32LE(8)) {
+    throw new Error('Invalid bundle chunk table');
+  }
+  const table = read(chunkCount * 4, 60);
+
+  const decoded = Buffer.allocUnsafe(fullSize);
+  let input = packedStart;
+  let output = 0;
+  for (let chunk = 0; chunk < chunkCount; chunk++) {
+    const packedChunkSize = table.readUInt32LE(chunk * 4);
+    const decodedChunkSize = Math.min(chunkSize, fullSize - output);
+    if (packedChunkSize < 2 || input + packedChunkSize > packedSize + packedStart) {
+      throw new Error('Invalid compressed chunk size');
+    }
+    const compressed = read(packedChunkSize, input);
+    decoded.set(decompressUnsafe(compressed, decodedChunkSize), output);
+    input += packedChunkSize;
+    output += decodedChunkSize;
+  }
+  if (input !== packedSize + packedStart || output !== fullSize) throw new Error('Mismatched bundle size');
+  return decoded;
+}
+
+function readIndex(data) {
+  let cursor = 0;
+  function readCount() {
+    const count = data.readUInt32LE(cursor);
+    cursor += 4;
+    return count;
+  }
+  function take(length) {
+    if (cursor + length > data.length) throw new Error('Truncated GGPK bundle index');
+    const bytes = data.subarray(cursor, cursor + length);
+    cursor += length;
+    return bytes;
+  }
+  const bundleCount = readCount();
+  const bundles = [];
+  for (let index = 0; index < bundleCount; index++) {
+    const length = readCount();
+    const name = take(length).toString('utf8');
+    const sizeOffset = cursor;
+    bundles.push({ name, size: readCount(), sizeOffset });
+  }
+  const fileCount = readCount();
+  const files = take(fileCount * 20);
+  const directoryCount = readCount();
+  const directories = take(directoryCount * 20);
+  const paths = decodeBundle((length, offset) => {
+    if (cursor + offset + length > data.length) throw new Error('Truncated GGPK path bundle');
+    return data.subarray(cursor + offset, cursor + offset + length);
+  });
+  return { bundles, files, directories, paths };
+}
+
+function indexedRoot() {
+  const header = readPack(28, 0);
+  if (header.toString('ascii', 4, 8) !== 'GGPK' || header.readUInt32LE(8) !== 4) {
+    throw new Error('Expected GGPK v4');
+  }
+  const root = readRecord(Number(header.readBigUInt64LE(12)));
+  const bundleFolder = findChild(root, 'Bundles2');
+  const indexRecord = findChild(bundleFolder, indexFile);
+  if (indexRecord.kind !== 'FILE') throw new Error('Expected a GGPK bundle index record');
+  verifyDirectory(root);
+  verifyDirectory(bundleFolder);
+  verifyPayloadDigest(indexRecord);
+  return { root, bundleFolder, indexRecord };
+}
+
+function loadIndex() {
+  const records = indexedRoot();
+  const raw = decodeRecord(records.indexRecord);
+  return { ...records, raw, ...readIndex(raw) };
+}
+
+function decodeRecord(record) {
+  if (record.kind !== 'FILE') throw new Error(`Expected a GGPK file at ${record.name}`);
+  return decodeBundle((length, offset) => {
+    if (offset + length > record.dataLength) throw new Error(`Truncated GGPK file ${record.name}`);
+    return readPack(length, record.dataOffset + offset);
+  });
+}
+
+function parsePaths(data) {
+  const paths = [];
+  let buildingPrefixes = false;
+  let prefixes = [];
+  let cursor = 0;
+  while (cursor < data.length) {
+    const prefixIndex = data.readUInt32LE(cursor);
+    cursor += 4;
+    if (prefixIndex === 0) {
+      buildingPrefixes = !buildingPrefixes;
+      if (buildingPrefixes) prefixes = [];
+      continue;
+    }
+    const end = data.indexOf(0, cursor);
+    if (end === -1) throw new Error('Unterminated path');
+    const path = (prefixes[prefixIndex - 1] ?? '') + data.toString('utf8', cursor, end);
+    (buildingPrefixes ? prefixes : paths).push(path);
+    cursor = end + 1;
+  }
+  return paths;
+}
+
+function murmurPath(path) {
+  const bytes = Buffer.from(path.toLowerCase());
+  const multiplier = 0xc6a4a7935bd1e995n;
+  const multiply = value => BigInt.asUintN(64, value * multiplier);
+  let hash = 0x1337b33fn ^ multiply(BigInt(bytes.length));
+  let cursor = 0;
+  for (; cursor + 8 <= bytes.length; cursor += 8) {
+    let word = multiply(bytes.readBigUInt64LE(cursor));
+    word = multiply(word ^ (word >> 47n));
+    hash = multiply(hash ^ word);
+  }
+  if (cursor < bytes.length) {
+    let tail = 0n;
+    for (let shift = 0n; cursor < bytes.length; cursor++, shift += 8n) {
+      tail |= BigInt(bytes[cursor]) << shift;
+    }
+    hash = multiply(hash ^ tail);
+  }
+  hash = multiply(hash ^ (hash >> 47n));
+  return hash ^ (hash >> 47n);
+}
+
+function lookupPackedBundle(index, bundleNumber) {
+  const bundle = index.bundles[bundleNumber];
+  if (!bundle) throw new Error(`Invalid index bundle number ${bundleNumber}`);
+  const components = `${bundle.name}.bundle.bin`.split('/');
+  const parents = [index.root, index.bundleFolder];
+  for (const component of components.slice(0, -1)) parents.push(findChild(parents.at(-1), component));
+  return { bundle, parents, record: findChild(parents.at(-1), components.at(-1)) };
+}
+
+function readIndexedAsset(index, cursor, cache) {
+  const { files } = index;
+  const number = files.readUInt32LE(cursor + 8);
+  const bundle = index.bundles[number];
+  if (!bundle) throw new Error(`Invalid index bundle number ${number}`);
+  const offset = files.readUInt32LE(cursor + 12);
+  const size = files.readUInt32LE(cursor + 16);
+  let payload = cache.get(number);
+  if (!payload) {
+    const { record } = lookupPackedBundle(index, number);
+    verifyPayloadDigest(record);
+    payload = decodeRecord(record);
+    if (cache.size >= 4) cache.delete(cache.keys().next().value);
+    cache.set(number, payload);
+  }
+  if (payload.length !== bundle.size || offset + size > payload.length) {
+    throw new Error(`Asset range outside bundle at index offset ${cursor}`);
+  }
+  return payload.subarray(offset, offset + size);
+}
+
+function rawOodleBlock(bytes, codec) {
+  const block = Buffer.allocUnsafe(bytes.length + 2);
+  block[0] = 0xcc;
+  block[1] = codec;
+  bytes.copy(block, 2);
+  if (!bytes.equals(decompressUnsafe(block, bytes.length))) throw new Error('Raw Oodle round-trip failed');
+  return block;
+}
+
+function encodeUpdatedIndex(index, changedChunks) {
+  const record = index.indexRecord;
+  const oldHeader = readPack(60, record.dataOffset);
+  const chunkCount = oldHeader.readUInt32LE(36);
+  const chunkSize = oldHeader.readUInt32LE(40);
+  const oldSizes = readPack(chunkCount * 4, record.dataOffset + 60);
+  const newSizes = Buffer.alloc(oldSizes.length);
+  const oldHash = createHash('sha256').update(oldHeader).update(oldSizes);
+  let offset = record.dataOffset + oldHeader.readUInt32LE(8) + 12;
+  let newSize = 0;
+  const blocks = [];
+  for (let chunk = 0; chunk < chunkCount; chunk++) {
+    const compressed = readPack(oldSizes.readUInt32LE(chunk * 4), offset);
+    oldHash.update(compressed);
+    offset += compressed.length;
+    let block = compressed;
+    if (changedChunks.has(chunk)) {
+      const rawChunk = index.raw.subarray(chunk * chunkSize, (chunk + 1) * chunkSize);
+      block = rawOodleBlock(rawChunk, compressed[1] & 0x7f);
+    }
+    newSizes.writeUInt32LE(block.length, chunk * 4);
+    newSize += block.length;
+    blocks.push(block);
+  }
+  if (offset !== record.dataOffset + record.dataLength || !oldHash.digest().equals(readPack(32, record.offset + 12))) {
+    throw new Error('Existing index payload does not match the GGPK file record');
+  }
+  const newHeader = Buffer.from(oldHeader);
+  newHeader.writeUInt32LE(newSize, 4);
+  newHeader.writeBigUInt64LE(BigInt(newSize), 28);
+  return [newHeader, newSizes, ...blocks];
+}
+
+function storedDigest(record) {
+  return readPack(32, record.offset + (record.kind === 'PDIR' ? 16 : 12));
+}
+
+function directoryDigest(directory, changes = new Map()) {
+  const hash = createHash('sha256');
+  const entries = readPack(directory.childCount * 12, directory.dataOffset);
+  for (let index = 0; index < directory.childCount; index++) {
+    const offset = Number(entries.readBigUInt64LE(index * 12 + 4));
+    hash.update(changes.get(offset) ?? storedDigest(readRecord(offset)));
+  }
+  return hash.digest();
+}
+
+function verifyDirectory(directory) {
+  if (!directoryDigest(directory).equals(storedDigest(directory))) {
+    throw new Error(`Invalid GGPK directory digest for ${directory.name || '(root)'}`);
+  }
+}
+
+function appendBundleContents(record, originalSize, additions) {
+  const header = readPack(60, record.dataOffset);
+  const chunkCount = header.readUInt32LE(36);
+  const chunkSize = header.readUInt32LE(40);
+  const table = readPack(chunkCount * 4, record.dataOffset + 60);
+  const originalPayloadOffset = 60 + table.length;
+  if (header.readUInt32LE(0) !== originalSize || chunkCount !== Math.ceil(originalSize / chunkSize) ||
+      12 + header.readUInt32LE(8) !== originalPayloadOffset) {
+    throw new Error(`Invalid source bundle ${record.name}`);
+  }
+  const hash = createHash('sha256').update(header).update(table);
+  const blocks = [];
+  let offset = record.dataOffset + originalPayloadOffset;
+  let tail = Buffer.alloc(0);
+  let codec = null;
+  for (let chunk = 0; chunk < chunkCount; chunk++) {
+    const block = readPack(table.readUInt32LE(chunk * 4), offset);
+    const chunkLength = Math.min(chunkSize, originalSize - chunk * chunkSize);
+    codec ??= block[1] & 0x7f;
+    hash.update(block);
+    if (chunkLength === chunkSize) blocks.push(block);
+    else tail = Buffer.from(decompressUnsafe(block, chunkLength));
+    offset += block.length;
+  }
+  if (offset !== record.dataOffset + record.dataLength || !hash.digest().equals(storedDigest(record)) || codec === null) {
+    throw new Error(`Unverified source bundle ${record.name}`);
+  }
+
+  const added = Buffer.concat([tail, ...additions]);
+  for (let start = 0; start < added.length; start += chunkSize) {
+    blocks.push(rawOodleBlock(added.subarray(start, start + chunkSize), codec));
+  }
+  const newSize = originalSize + added.length - tail.length;
+  const newTable = Buffer.alloc(blocks.length * 4);
+  let compressedSize = 0;
+  for (const [chunk, block] of blocks.entries()) {
+    newTable.writeUInt32LE(block.length, chunk * 4);
+    compressedSize += block.length;
+  }
+  if (blocks.length !== Math.ceil(newSize / chunkSize)) throw new Error('Rebuilt bundle chunk count mismatch');
+  header.writeUInt32LE(newSize, 0);
+  header.writeUInt32LE(compressedSize, 4);
+  header.writeUInt32LE(48 + newTable.length, 8);
+  header.writeBigUInt64LE(BigInt(newSize), 20);
+  header.writeBigUInt64LE(BigInt(compressedSize), 28);
+  header.writeUInt32LE(blocks.length, 36);
+  return { size: newSize, segments: [header, newTable, ...blocks] };
+}
+
+function tableLayout(asset) {
+  const rows = asset.readUInt32LE(0);
+  const separator = asset.indexOf(Buffer.alloc(8, 0xbb), 4);
+  const rowBytes = rows === 0 ? 0 : (separator - 4) / rows;
+  if (separator < 4 || !Number.isInteger(rowBytes) || rowBytes < 0) throw new Error('Invalid DATCL64 row layout');
+  return { rows, separator, rowBytes };
+}
+
+function tableString(asset, row, layout, column = 0) {
+  if (column + 8 > layout.rowBytes) return null;
+  const value = asset.readBigUInt64LE(4 + row * layout.rowBytes + column);
+  if (value > BigInt(asset.length - layout.separator - 4)) return null;
+  let offset = layout.separator + Number(value);
+  const letters = [];
+  while (offset + 4 <= asset.length && letters.length <= 240) {
+    const code = asset.readUInt32LE(offset);
+    if (code === 0) return letters.join('');
+    if (code < 0x20 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+    letters.push(String.fromCodePoint(code));
+    offset += 4;
+  }
+  return null;
+}
+
+function compatibleTable(name, source, translated) {
+  const before = tableLayout(source);
+  const after = tableLayout(translated);
+  if (before.rows !== after.rows || before.rowBytes !== after.rowBytes) return false;
+  const fixedKeys = questRowKeys.get(name);
+  if (!fixedKeys && !stableStringIds.has(name)) return true;
+  let sharedKeys = 0;
+  if (before.rows > 0 && fixedKeys?.some(([, end]) => end > before.rowBytes)) return false;
+  for (let row = 0; row < before.rows; row++) {
+    if (fixedKeys) {
+      const offset = 4 + row * before.rowBytes;
+      const matches = fixedKeys.every(([start, end]) =>
+        source.subarray(offset + start, offset + end).equals(translated.subarray(offset + start, offset + end)));
+      if (!matches) return false;
+      sharedKeys++;
+      continue;
+    }
+    const originalKey = tableString(source, row, before);
+    if (!originalKey || !/^[A-Za-z][A-Za-z0-9_./:-]+$/.test(originalKey)) continue;
+    const translatedKey = tableString(translated, row, after);
+    if (originalKey !== translatedKey) return false;
+    sharedKeys++;
+  }
+  if (before.rows > 0 && sharedKeys === 0) return false;
+  if (name === 'queststates.datcl64') verifyQuestFlags(source, translated, before);
+  return true;
+}
+
+function verifyQuestFlags(original, localized, layout) {
+  if (layout.rows > 0 && layout.rowBytes < 52) throw new Error('Invalid quest state flag columns');
+  function flags(asset, field) {
+    const count = asset.readBigUInt64LE(field);
+    if (count === 0n) return Buffer.alloc(0);
+    const offset = asset.readBigUInt64LE(field + 8) + BigInt(layout.separator);
+    const end = offset + count * 16n;
+    if (offset < BigInt(layout.separator + 8) || end > BigInt(asset.length)) {
+      throw new Error('Quest flag list outside its data table');
+    }
+    return asset.subarray(Number(offset), Number(end));
+  }
+  for (let row = 0; row < layout.rows; row++) {
+    const offset = 4 + row * layout.rowBytes;
+    for (const column of [20, 36]) {
+      if (!flags(original, offset + column).equals(flags(localized, offset + column))) {
+        throw new Error(`Quest state flags differ in row ${row}`);
+      }
+    }
+  }
+}
+
+function verifyPayloadDigest(record) {
+  const digest = createHash('sha256');
+  for (let offset = 0; offset < record.dataLength; offset += 1024 * 1024) {
+    digest.update(readPack(Math.min(record.dataLength - offset, 1024 * 1024), record.dataOffset + offset));
+  }
+  if (!digest.digest().equals(storedDigest(record))) throw new Error(`Bad payload SHA-256 for ${record.name}`);
+}
+
+function localizedPaths(index) {
+  const japanese = new Set();
+  const traditional = new Set();
+  const descriptions = new Set();
+  for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
+    const start = index.directories.readUInt32LE(cursor + 8);
+    const size = index.directories.readUInt32LE(cursor + 12);
+    if (start + size > index.paths.length) throw new Error('Invalid GGPK path table range');
+    for (const name of parsePaths(index.paths.subarray(start, start + size))) {
+      const path = name.toLowerCase();
+      if (/^data\/statdescriptions\/.+\.csd$/.test(path)) descriptions.add(path);
+      const match = localeFolder.exec(path);
+      if (!match || !/\.(?:datcl64|dds|dds\.header)$/.test(path)) continue;
+      (match[2] === 'japanese' ? japanese : traditional).add(path);
+    }
+  }
+  const pairs = [];
+  let unmatched = 0;
+  for (const path of [...japanese].sort()) {
+    const source = path.replace(localeFolder, '$1traditional chinese');
+    const isTable = path.endsWith('.datcl64');
+    const previousImage = path.replace(/\.header$/, '');
+    const translatedImage = source.replace(/\.header$/, '');
+    const imageHasMatchingParts = japanese.has(previousImage) && traditional.has(translatedImage) &&
+      japanese.has(`${previousImage}.header`) === traditional.has(`${translatedImage}.header`);
+    if (!traditional.has(source) || (!isTable && !imageHasMatchingParts)) {
+      unmatched++;
+      continue;
+    }
+    pairs.push({ target: path, source, isTable });
+  }
+  if (!pairs.some(pair => pair.isTable) || descriptions.size === 0) {
+    throw new Error('找不到可配對的 Mac 語系文字表或共用說明檔');
+  }
+  return { pairs, descriptions: [...descriptions].sort(), unmatched };
+}
+
+function locateAssets(index, paths) {
+  const wanted = new Map(paths.map(path => [murmurPath(path), path]));
+  const locations = new Map();
+  for (let cursor = 0; cursor < index.files.length && wanted.size > 0; cursor += 20) {
+    const hash = index.files.readBigUInt64LE(cursor);
+    const path = wanted.get(hash);
+    if (path === undefined) continue;
+    wanted.delete(hash);
+    locations.set(path, cursor);
+    const bundle = index.bundles[index.files.readUInt32LE(cursor + 8)];
+    const start = index.files.readUInt32LE(cursor + 12);
+    const length = index.files.readUInt32LE(cursor + 16);
+    if (!bundle || start + length > bundle.size || length === 0) {
+      throw new Error(`Invalid indexed asset range for ${path}`);
+    }
+  }
+  if (wanted.size > 0) throw new Error(`這個版本缺少必要資源 ${[...wanted.values()].join(', ')}`);
+  return locations;
+}
+
+function planArchive(path, prepareChanges) {
+  return withArchive(path, revision => {
+    const index = loadIndex();
+    const digest = storedDigest(index.indexRecord).toString('hex');
+    const rootDigest = storedDigest(index.root).toString('hex');
+    const { pairs, descriptions, unmatched } = localizedPaths(index);
+    const locations = locateAssets(index, [...pairs.flatMap(({ source, target }) => [source, target]), ...descriptions]);
+    const chunkSize = readPack(60, index.indexRecord.dataOffset).readUInt32LE(40);
+    const changedChunks = new Set();
+    function markChanged(buffer, offset, length) {
+      const start = buffer.byteOffset - index.raw.byteOffset + offset;
+      const last = start + length - 1;
+      for (let chunk = Math.floor(start / chunkSize); chunk <= Math.floor(last / chunkSize); chunk++) {
+        changedChunks.add(chunk);
+      }
+    }
+
+    const payloads = new Map();
+    const skipped = [];
+    let tables = 0;
+    let imageResources = 0;
+    let redirects = 0;
+    for (const { target, source, isTable } of pairs) {
+      const targetOffset = locations.get(target);
+      const sourceOffset = locations.get(source);
+      const oldPointer = index.files.subarray(targetOffset + 8, targetOffset + 20);
+      const newPointer = index.files.subarray(sourceOffset + 8, sourceOffset + 20);
+      const alreadyRedirected = oldPointer.equals(newPointer);
+      const translation = readIndexedAsset(index, sourceOffset, payloads);
+      if (isTable) {
+        if (alreadyRedirected) {
+          tableLayout(translation);
+        } else if (!compatibleTable(basename(target), readIndexedAsset(index, targetOffset, payloads), translation)) {
+          skipped.push(target);
+          continue;
+        }
+        tables++;
+      } else {
+        imageResources++;
+      }
+      if (alreadyRedirected) continue;
+      redirects++;
+      if (prepareChanges) {
+        newPointer.copy(oldPointer);
+        markChanged(index.files, targetOffset + 8, 12);
+      }
+    }
+    payloads.clear();
+
+    const groups = new Map();
+    for (const description of descriptions) {
+      const cursor = locations.get(description);
+      const number = index.files.readUInt32LE(cursor + 8);
+      if (!groups.has(number)) groups.set(number, []);
+      groups.get(number).push({ path: description, cursor });
+    }
+
+    const changes = [];
+    const checkedDirectories = new Set([index.root.offset, index.bundleFolder.offset]);
+    let localized = 0;
+    let fallback = 0;
+    let descriptionChanges = 0;
+    for (const [number, targets] of groups) {
+      const { bundle, record, parents } = lookupPackedBundle(index, number);
+      for (const directory of parents) {
+        if (checkedDirectories.has(directory.offset)) continue;
+        verifyDirectory(directory);
+        checkedDirectories.add(directory.offset);
+      }
+      verifyPayloadDigest(record);
+      const payload = decodeRecord(record);
+      if (payload.length !== bundle.size) throw new Error(`Wrong bundle payload size for ${bundle.name}`);
+
+      let appendAt = bundle.size;
+      const additions = [];
+      for (const { path: description, cursor } of targets) {
+        const start = index.files.readUInt32LE(cursor + 12);
+        const end = start + index.files.readUInt32LE(cursor + 16);
+        const asset = payload.subarray(start, end);
+        const { data, statistics } = putTraditionalChineseInSegment(asset, description, japaneseSlot);
+        localized += statistics.withTraditional;
+        fallback += statistics.fallback;
+        if (statistics.changed === 0) {
+          if (!data.equals(asset)) throw new Error(`Unverifiable CSD round trip for ${description}`);
+          continue;
+        }
+        descriptionChanges++;
+        if (!prepareChanges) continue;
+        index.files.writeUInt32LE(appendAt, cursor + 12);
+        index.files.writeUInt32LE(data.length, cursor + 16);
+        markChanged(index.files, cursor + 12, 8);
+        appendAt += data.length;
+        additions.push(data);
+      }
+      if (additions.length === 0) continue;
+      const encoded = appendBundleContents(record, bundle.size, additions);
+      if (encoded.size !== appendAt) throw new Error(`Wrong rewritten size for ${bundle.name}`);
+      index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
+      markChanged(index.raw, bundle.sizeOffset, 4);
+      changes.push({ record, parents, segments: encoded.segments });
+    }
+    if (localized === 0) throw new Error('共用說明檔沒有可用的官方繁中段落');
+
+    if (changedChunks.size > 0) {
+      const segments = encodeUpdatedIndex(index, changedChunks);
+      changes.push({ record: index.indexRecord, parents: [index.root, index.bundleFolder], segments });
+    }
+    return {
+      revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
+      tables, imageResources, descriptions: descriptions.length, skipped,
+    };
+  });
+}
+
+function isSameFile(expected, actual) {
+  return actual?.isFile() && expected.dev === actual.dev && expected.ino === actual.ino &&
+    expected.size === actual.size && expected.mtimeNs === actual.mtimeNs;
+}
+
+function unchanged(path, expected) {
+  const current = lstatSync(path, { bigint: true });
+  if (!isSameFile(expected, current) || expected.ctimeNs !== current.ctimeNs) {
+    throw new Error(`讀取期間檔案有變動，請關閉遊戲與更新器後再執行 ${path}`);
+  }
+}
+
+function writeStagedRecords(path, source, changes) {
+  withArchive(path, staged => {
+    if (staged.ino === source.revision.ino || staged.dev !== source.revision.dev || staged.size !== source.revision.size) {
+      throw new Error('找不到獨立的 GGPK 工作副本');
+    }
+    const original = indexedRoot();
+    if (storedDigest(original.indexRecord).toString('hex') !== source.digest ||
+        storedDigest(original.root).toString('hex') !== source.rootDigest) {
+      throw new Error('工作副本的索引或資料樹與更新後的 GGPK 不符');
+    }
+
+    const updatedDigests = new Map();
+    const directories = new Map();
+    const fileUpdates = [];
+    let end = Number(staged.size);
+    for (const { record, parents, segments } of changes) {
+      if (record.kind !== 'FILE' || record.linkOffset === undefined || updatedDigests.has(record.offset)) {
+        throw new Error(`Invalid record replacement for ${record.name}`);
+      }
+      const hash = createHash('sha256');
+      for (const segment of segments) hash.update(segment);
+      const checksum = hash.digest();
+      const prefix = readPack(record.dataOffset - record.offset, record.offset);
+      const originalRecordLength = prefix.readUInt32LE(0);
+      const newRecordLength = prefix.length + segments.reduce((sum, segment) => sum + segment.length, 0);
+      prefix.writeUInt32LE(newRecordLength, 0);
+      checksum.copy(prefix, 12);
+      updatedDigests.set(record.offset, checksum);
+      parents.forEach((directory, depth) => directories.set(directory.offset, { directory, depth }));
+      fileUpdates.push({ record, prefix, segments, newOffset: end, originalRecordLength });
+      end += newRecordLength;
+    }
+
+    const directoryUpdates = [...directories.values()].sort((a, b) => b.depth - a.depth);
+    for (const { directory } of directoryUpdates) {
+      verifyDirectory(directory);
+      updatedDigests.set(directory.offset, directoryDigest(directory, updatedDigests));
+    }
+
+    const writer = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW);
+    function write(bytes, at) {
+      if (writeSync(writer, bytes, 0, bytes.length, at) !== bytes.length) throw new Error(`Short GGPK write at ${at}`);
+    }
+    try {
+      const current = fstatSync(writer, { bigint: true });
+      if (!isSameFile(staged, current) || staged.ctimeNs !== current.ctimeNs) throw new Error('工作副本已變動');
+      for (const { newOffset, prefix, segments } of fileUpdates) {
+        let position = newOffset;
+        for (const segment of [prefix, ...segments]) {
+          write(segment, position);
+          position += segment.length;
+        }
+      }
+      fsyncSync(writer);
+      const pointer = Buffer.alloc(8);
+      for (const { record, newOffset } of fileUpdates) {
+        pointer.writeBigUInt64LE(BigInt(newOffset));
+        write(pointer, record.linkOffset);
+      }
+      for (const { directory } of directoryUpdates) write(updatedDigests.get(directory.offset), directory.offset + 16);
+      let freeHead = readPack(8, 20).readBigUInt64LE(0);
+      for (const { record, originalRecordLength } of fileUpdates) {
+        const free = Buffer.alloc(16);
+        free.writeUInt32LE(originalRecordLength, 0);
+        free.write('FREE', 4, 'ascii');
+        free.writeBigUInt64LE(freeHead, 8);
+        write(free, record.offset);
+        freeHead = BigInt(record.offset);
+      }
+      pointer.writeBigUInt64LE(freeHead);
+      write(pointer, 20);
+      fsyncSync(writer);
+    } finally {
+      closeSync(writer);
+    }
+  });
+}
+
+function readBuild(directory) {
+  const plist = join(directory, gameApp, 'Contents/Info.plist');
+  const build = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleVersion', plist], { encoding: 'utf8' }).trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(build)) throw new Error('無法識別 PoE 2 客戶端版本');
+  return build;
+}
+
+function readOriginalLanguage(directory) {
+  const preferences = join(directory, 'Preferences/poe2_production_Config.ini');
+  try {
+    const config = readFileSync(preferences, 'utf8');
+    const code = config.match(/^\s*language\s*=\s*([^\s;#]+)/mi)?.[1];
+    return code && localeCode.test(code) ? code : 'en-US';
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return 'en-US';
+  }
+}
+
+function assertGameClosed(directory) {
+  const executables = join(directory, gameApp, 'Contents/MacOS') + '/';
+  const output = execFileSync('/bin/ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' });
+  for (const line of output.split('\n')) {
+    const match = line.match(/^\s*(\d+)\s+(.+)$/);
+    if (!match) continue;
+    const [, pid, command] = match;
+    if (command.startsWith(executables) || /^(?:.*\/Contents\/MacOS\/)?(?:Path of Exile 2|PoE2Launcher)$/.test(command)) {
+      throw new Error(`PoE 2 或啟動器仍在執行（PID ${pid}）。請關閉後再執行。`);
+    }
+  }
+}
+
+function fileOperation(operation, source, destination) {
+  try {
+    execFileSync(fileOperations, [operation, source, destination], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch (error) {
+    throw new Error(`GGPK 檔案操作失敗 ${operation} ${destination}\n${error.stderr?.trim() || error.message}`);
+  }
+}
+
+function revisionAt(path) {
+  try {
+    return lstatSync(path, { bigint: true });
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+function fingerprint(path) {
+  return withArchive(path, revision => {
+    const { root, indexRecord } = indexedRoot();
+    return { revision, digest: storedDigest(indexRecord).toString('hex'), rootDigest: storedDigest(root).toString('hex') };
+  });
+}
+
+function cloneVerified(source, destination, expected) {
+  unchanged(source, expected.revision);
+  fileOperation('clone', source, destination);
+  const cloned = fingerprint(destination);
+  if (cloned.revision.dev !== expected.revision.dev || cloned.revision.ino === expected.revision.ino ||
+      !matchesSnapshot(cloned, describeSnapshot(source, expected))) {
+    throw new Error(`GGPK 副本驗證失敗 ${destination}`);
+  }
+  return cloned;
+}
+
+function describeSnapshot(path, entry) {
+  return { name: basename(path), digest: entry.digest, rootDigest: entry.rootDigest, size: entry.revision.size.toString() };
+}
+
+function matchesSnapshot(entry, snapshot) {
+  return entry.digest === snapshot.digest && entry.rootDigest === snapshot.rootDigest && entry.revision.size.toString() === snapshot.size;
+}
+
+function storeReceipt(backup, build, locale, original, localizedPath, localized) {
+  const receipt = {
+    format: 1, build, locale, created: Date.now(),
+    original: describeSnapshot(backup, original),
+    localized: describeSnapshot(localizedPath, localized),
+  };
+  const destination = `${backup}.json`;
+  const file = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+  try {
+    const data = Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`);
+    if (writeSync(file, data, 0, data.length) !== data.length) throw new Error('無法寫入還原紀錄');
+    fsyncSync(file);
+  } finally {
+    closeSync(file);
+  }
+}
+
+function findReceipt(directory, build, entry) {
+  const found = [];
+  for (const file of readdirSync(directory, { withFileTypes: true })) {
+    if (!file.isFile() || !file.name.startsWith(`${backupPrefix}${build}-`) || !file.name.endsWith('.json')) continue;
+    const path = join(directory, file.name);
+    const metadata = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const fileStat = fstatSync(metadata);
+      if (!fileStat.isFile() || fileStat.size > 4096) continue;
+      const receipt = JSON.parse(readFileSync(metadata, 'utf8'));
+      const backupName = file.name.slice(0, -5);
+      function validSnapshot(snapshot, expectedName) {
+        return snapshot?.name === expectedName && /^[a-f0-9]{64}$/.test(snapshot.digest) &&
+          /^[a-f0-9]{64}$/.test(snapshot.rootDigest) && /^[0-9]+$/.test(snapshot.size);
+      }
+      if (receipt?.format !== 1 || receipt.build !== build || !localeCode.test(receipt.locale) ||
+          !validSnapshot(receipt.original, backupName) || !validSnapshot(receipt.localized, `${backupName}.zh-Hant`)) continue;
+      const original = matchesSnapshot(entry, receipt.original);
+      const localized = matchesSnapshot(entry, receipt.localized);
+      if (original || localized) found.push({ receipt, original, localized });
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    } finally {
+      closeSync(metadata);
+    }
+  }
+  return found.sort((a, b) => b.receipt.created - a.receipt.created)[0];
+}
+
+function commitArchive(active, staged, backup, original, candidate, saved) {
+  let swapError;
+  try {
+    fileOperation('swap', staged, active);
+  } catch (error) {
+    swapError = error;
+  }
+
+  const candidateInstalled = isSameFile(candidate, revisionAt(active));
+  if (!candidateInstalled) throw swapError ?? new Error(`換檔時活躍 GGPK 有變動。備份位於 ${backup}`);
+  if (!isSameFile(original, revisionAt(staged))) {
+    // Keep an update that won the race between our preflight and the atomic swap.
+    try { fileOperation('swap', staged, active); } catch (error) { console.error(error.message); }
+    throw new Error(`換檔時偵測到 GGPK 有其他變動。換檔前的備份位於 ${backup}`);
+  }
+
+  // The backup already exists independently. Move the exact displaced file into its place.
+  unchanged(backup, saved);
+  renameSync(staged, backup);
+}
+
+function cleanupStaging(scratch, staged, attemptedSwap, candidate) {
+  try {
+    const remaining = revisionAt(staged);
+    if (remaining && attemptedSwap && !isSameFile(candidate, remaining)) {
+      console.warn(`待確認的原始 GGPK 保留在 ${staged}`);
+    } else {
+      if (remaining) unlinkSync(staged);
+      rmdirSync(scratch);
+    }
+  } catch (error) {
+    console.warn(`無法清理工作目錄 ${scratch}\n${error.message}`);
+  }
+}
+
+function applyChanges(directory, active, build, plan, originalLocale) {
+  const scratch = mkdtempSync(join(directory, stagingPrefix));
+  const staged = join(scratch, 'Content.ggpk');
+  const suffix = basename(scratch).slice(stagingPrefix.length);
+  const backup = join(directory, `${backupPrefix}${build}-${suffix}`);
+  let verified;
+  let attemptedSwap = false;
+  try {
+    unchanged(active, plan.revision);
+    console.log('以 APFS 建立工作副本。');
+    fileOperation('clone', active, staged);
+    unchanged(active, plan.revision);
+    writeStagedRecords(staged, plan, plan.changes);
+
+    console.log('重新讀取工作副本，核對繁中資源與 GGPK 索引。');
+    verified = planArchive(staged, false);
+    if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
+        verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
+        verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
+        verified.skipped.join('\n') !== plan.skipped.join('\n')) {
+      throw new Error('工作副本的讀回驗證失敗');
+    }
+    if (readBuild(directory) !== build) throw new Error('處理期間 PoE 2 的版本有變動，請更新完再執行');
+    assertGameClosed(directory);
+    const saved = cloneVerified(active, backup, plan);
+    const localizedPath = `${backup}.zh-Hant`;
+    cloneVerified(staged, localizedPath, verified);
+    storeReceipt(backup, build, originalLocale, saved, localizedPath, verified);
+    console.log(`換檔前的 GGPK 已備份至 ${backup}`);
+    unchanged(staged, verified.revision);
+    if (readBuild(directory) !== build) throw new Error('換檔前偵測到 PoE 2 版本已變動');
+    assertGameClosed(directory);
+    unchanged(active, plan.revision);
+    attemptedSwap = true;
+    commitArchive(active, staged, backup, plan.revision, verified.revision, saved.revision);
+    return verified.digest;
+  } finally {
+    cleanupStaging(scratch, staged, attemptedSwap, verified?.revision);
+  }
+}
+
+function switchSnapshot(directory, active, build, entry, current, target) {
+  const currentPath = join(directory, current.name);
+  const targetPath = join(directory, target.name);
+  const desired = fingerprint(targetPath);
+  if (!matchesSnapshot(desired, target)) throw new Error(`GGPK 備份與版本紀錄不符 ${targetPath}`);
+
+  // A missing safety copy can be recreated from the matching active archive.
+  const saved = revisionAt(currentPath) ? fingerprint(currentPath) : cloneVerified(active, currentPath, entry);
+  if (!matchesSnapshot(saved, current)) throw new Error(`GGPK 備份與版本紀錄不符 ${currentPath}`);
+
+  const scratch = mkdtempSync(join(directory, stagingPrefix));
+  const staged = join(scratch, 'Content.ggpk');
+  let candidate;
+  let attemptedSwap = false;
+  try {
+    candidate = cloneVerified(targetPath, staged, desired);
+    if (readBuild(directory) !== build) throw new Error('換檔前偵測到 PoE 2 版本已變動');
+    assertGameClosed(directory);
+    unchanged(active, entry.revision);
+    unchanged(currentPath, saved.revision);
+    attemptedSwap = true;
+    commitArchive(active, staged, currentPath, entry.revision, candidate.revision, saved.revision);
+  } finally {
+    cleanupStaging(scratch, staged, attemptedSwap, candidate?.revision);
+  }
+}
+
+function launchGame(directory, locale, skipPatch) {
+  const flags = [skipPatch ? '--nopatch' : null, `--language=${locale}`].filter(Boolean);
+  execFileSync('/usr/bin/open', ['-a', join(directory, gameApp), '--args', ...flags]);
+  console.log('已開啟 Path of Exile 2。若啟動器顯示 Launch，請按下繼續。');
+}
+
+function main(args) {
+  let folder = defaultGameDirectory;
+  let mode = 'apply';
+  let launch = true;
+  for (let position = 0; position < args.length; position++) {
+    const argument = args[position];
+    if (argument === '--help' || argument === '-h') {
+      console.log('PoE 2 一鍵繁中\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+        '要換回套用前的版本，執行「還原並啟動.command」。\n' +
+        '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
+        '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
+      return;
+    }
+    if (['--play', '--restore', '--check'].includes(argument)) {
+      mode = argument.slice(2);
+    } else if (argument === '--no-launch') {
+      launch = false;
+    } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
+      folder = resolve(args[++position]);
+    } else {
+      throw new Error(`無法識別的參數 ${argument}，請使用 --help 查看用法`);
+    }
+  }
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此工具適用於 Apple Silicon 的 macOS 原生版 PoE 2');
+  const directory = realpathSync(folder);
+  const build = readBuild(directory);
+  const active = join(directory, 'Content.ggpk');
+  if (mode !== 'check') assertGameClosed(directory);
+
+  if (mode === 'restore' || mode === 'play') {
+    const current = fingerprint(active);
+    const found = findReceipt(directory, build, current);
+    if (mode === 'restore' && !found) {
+      throw new Error('找不到符合目前版本與 GGPK 的套用紀錄。要更新遊戲，請直接開啟官方 App。');
+    }
+    if (mode === 'restore') {
+      const { receipt, localized } = found;
+      if (localized) switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
+      console.log(`已確認套用前的 GGPK（PoE 2 ${build}）。`);
+      if (launch) launchGame(directory, receipt.locale, false);
+      return;
+    }
+    if (found) {
+      if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
+        switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
+        console.log('已換上這個版本先前驗證的繁中 GGPK。');
+        if (launch) launchGame(directory, 'ja-JP', true);
+        return;
+      }
+      if (found.localized) {
+        console.log('目前的 GGPK 已是這個版本的繁中版。');
+        if (launch) launchGame(directory, 'ja-JP', true);
+        return;
+      }
+    }
+  }
+
+  console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
+  const plan = planArchive(active, mode !== 'check');
+  unchanged(active, plan.revision);
+  const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
+  if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
+  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個日文資源在這版找不到完整繁中配對。`);
+  if (plan.redirects === 0 && plan.descriptionChanges === 0) {
+    console.log(`Japanese 已套用繁中。已驗證 ${coverage}`);
+    if (mode === 'play' && launch) launchGame(directory, 'ja-JP', true);
+    return;
+  }
+  if (mode === 'check') {
+    console.log(`待重導 ${plan.redirects} 個日文資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
+    return;
+  }
+  const digest = applyChanges(directory, active, build, plan, readOriginalLanguage(directory));
+  console.log(`繁中已套用到 Japanese。已驗證 ${coverage}`);
+  if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
+  console.log(`新版索引 SHA-256 ${digest}`);
+  if (mode === 'play' && launch) launchGame(directory, 'ja-JP', true);
+}
+
+try {
+  main(process.argv.slice(2));
+} catch (error) {
+  console.error(`套用工具已停止。${error.message}`);
+  process.exitCode = 1;
+}
