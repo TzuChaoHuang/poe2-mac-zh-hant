@@ -15,4 +15,15 @@ if [[ ! -f "$node_path" || ! -x "$node_path" || ! -f "$entry_point" || ! -r "$en
   exit 1
 fi
 
+# 使用者已核准開啟本檔，一併解除同一包內附程式的下載隔離標記，
+# 免得它們各自再被 macOS 擋一次。只處理下列明確檔案、不遞迴；失敗一律略過。
+for quarantined_file in \
+  "$script_dir/繁中遊玩.command" \
+  "$script_dir/還原並啟動.command" \
+  "$script_dir/更新工具.command" \
+  "$script_dir/runtime/node" \
+  "$script_dir/lib/ggpk-fileops"; do
+  [[ -f "$quarantined_file" ]] && /usr/bin/xattr -d com.apple.quarantine "$quarantined_file" >/dev/null 2>&1
+done
+
 exec "$node_path" "$entry_point" --play "$@"
