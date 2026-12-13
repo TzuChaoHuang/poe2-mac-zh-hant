@@ -6,7 +6,7 @@
 
 適用於搭載 Apple Silicon（M 系列晶片）、執行 macOS 13.5 以上的 Mac，並使用安裝在預設位置的 PoE 2 官方 Mac 獨立版。
 
-1. 到 [GitHub Releases](https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest) 下載 v1.0.1 的 `PoE2-Mac-ZhHant.zip`。解壓縮後保留整個資料夾。
+1. 到 [GitHub Releases](https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest) 下載 v1.0.2 的 `PoE2-Mac-ZhHant.zip`。解壓縮後保留整個資料夾。
 2. 用官方啟動器完成更新，再關閉遊戲和啟動器。
 3. 雙擊 **繁中遊玩.command**。工具會將此版本可配對的官方繁中資源套到日文語系，並開啟遊戲。若啟動器顯示 **Launch**，按下便可繼續。
 
