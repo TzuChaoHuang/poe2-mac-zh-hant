@@ -10,4 +10,4 @@ PoE 2 一鍵繁中
 
 想切回原語系或準備更新時，請先關閉遊戲和啟動器，再雙擊「還原並啟動.command」。工具會依目前版本的套用紀錄與備份，還原套用前的 Content.ggpk 和語系設定，並開啟官方啟動器檢查更新。更新完成並關閉後，可再次雙擊「繁中遊玩.command」。
 
-備份位於遊戲目錄 ~/Library/Application Support/Path of Exile 2/。
+備份位於遊戲目錄 ~/Library/Application Support/Path of Exile 2/。工具只保留目前使用中的那一組備份。「繁中遊玩」確認這組備份完整後，會自動清除先前留下的舊備份。想另外留存的備份請先搬到別的資料夾。

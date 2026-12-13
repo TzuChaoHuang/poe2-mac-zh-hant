@@ -15,6 +15,10 @@ const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.u
 const stagingPrefix = '.poe2-zh-Hant-';
 const indexFile = '_.index.bin';
 const backupPrefix = 'Content.ggpk.before-zh-Hant-';
+// <prefix><build>-<mkdtemp suffix>, optionally followed by the localized copy or receipt extension.
+// The build part excludes hyphens here although readBuild allows them. Otherwise a copy the user
+// renamed to <backup>-backup would read as a backup of build "<build>-<suffix>" and be cleaned up.
+const backupFile = /^Content\.ggpk\.before-zh-Hant-[A-Za-z0-9][A-Za-z0-9._]{0,63}-[A-Za-z0-9]{6}(?:\.zh-Hant|\.json)?$/;
 const localeCode = /^[a-z]{2}(?:-[a-z0-9]{2,8}){0,2}$/i;
 
 const localeFolder = /(^|\/)(japanese|traditional chinese)(?=\/)/;
@@ -840,6 +844,36 @@ function findReceipt(directory, build, entry) {
   return found.sort((a, b) => b.receipt.created - a.receipt.created)[0];
 }
 
+// Every apply leaves a full-size backup set. Only the set matching the active archive can still be
+// restored, so earlier sets (including those of older builds) are dropped once a newer one is in use.
+// Cleanup is best effort and never fails the run.
+function removeSupersededBackups(directory, keptBackup) {
+  const kept = [keptBackup, `${keptBackup}.zh-Hant`, `${keptBackup}.json`];
+  let stale;
+  try {
+    // A set with a missing file cannot be restored, so it must not displace the others.
+    if (!kept.every(name => revisionAt(join(directory, name))?.isFile())) return;
+    stale = readdirSync(directory, { withFileTypes: true })
+      .filter(file => file.isFile() && backupFile.test(file.name) && !kept.includes(file.name))
+      .map(file => file.name)
+      // Receipts go first so an interrupted cleanup never leaves a record pointing at removed archives.
+      .sort((a, b) => Number(b.endsWith('.json')) - Number(a.endsWith('.json')));
+  } catch (error) {
+    console.warn(`無法檢查舊備份\n${error.message}`);
+    return;
+  }
+  let removed = 0;
+  for (const name of stale) {
+    try {
+      unlinkSync(join(directory, name));
+      removed++;
+    } catch (error) {
+      console.warn(`無法刪除舊備份 ${name}\n${error.message}`);
+    }
+  }
+  if (removed > 0) console.log(`已清除 ${removed} 個舊備份檔，保留 ${keptBackup} 這一組。`);
+}
+
 function commitArchive(active, staged, backup, original, candidate, saved) {
   let swapError;
   try {
@@ -910,6 +944,7 @@ function applyChanges(directory, active, build, plan, originalLocale) {
     unchanged(active, plan.revision);
     attemptedSwap = true;
     commitArchive(active, staged, backup, plan.revision, verified.revision, saved.revision);
+    removeSupersededBackups(directory, basename(backup));
     return verified.digest;
   } finally {
     cleanupStaging(scratch, staged, attemptedSwap, verified?.revision);
@@ -994,11 +1029,13 @@ function main(args) {
     if (found) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
+        removeSupersededBackups(directory, found.receipt.original.name);
         console.log('已換上這個版本先前驗證的繁中 GGPK。');
         if (launch) launchGame(directory, 'ja-JP', true);
         return;
       }
       if (found.localized) {
+        removeSupersededBackups(directory, found.receipt.original.name);
         console.log('目前的 GGPK 已是這個版本的繁中版。');
         if (launch) launchGame(directory, 'ja-JP', true);
         return;
