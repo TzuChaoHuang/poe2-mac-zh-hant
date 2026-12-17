@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 
-const japaneseSlot = 'Japanese';
+const englishLocale = 'en-US';
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
 const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.url));
@@ -21,7 +21,7 @@ const backupPrefix = 'Content.ggpk.before-zh-Hant-';
 const backupFile = /^Content\.ggpk\.before-zh-Hant-[A-Za-z0-9][A-Za-z0-9._]{0,63}-[A-Za-z0-9]{6}(?:\.zh-Hant|\.json)?$/;
 const localeCode = /^[a-z]{2}(?:-[a-z0-9]{2,8}){0,2}$/i;
 
-const localeFolder = /(^|\/)(japanese|traditional chinese)(?=\/)/;
+const traditionalFolder = '/traditional chinese/';
 const stableStringIds = new Set([
   'baseitemtypes', 'passiveskills', 'mods', 'itemclasses', 'clientstrings', 'clientstrings2',
   'activeskills', 'ascendancy', 'quest', 'questtrackergroup', 'mappins',
@@ -463,7 +463,7 @@ function verifyPayloadDigest(record) {
 }
 
 function localizedPaths(index) {
-  const japanese = new Set();
+  const available = new Set();
   const traditional = new Set();
   const descriptions = new Set();
   for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
@@ -473,33 +473,40 @@ function localizedPaths(index) {
     for (const name of parsePaths(index.paths.subarray(start, start + size))) {
       const path = name.toLowerCase();
       if (/^data\/statdescriptions\/.+\.csd$/.test(path)) descriptions.add(path);
-      const match = localeFolder.exec(path);
-      if (!match || !/\.(?:datcl64|dds|dds\.header)$/.test(path)) continue;
-      (match[2] === 'japanese' ? japanese : traditional).add(path);
+      const isTable = path.startsWith('data/') && path.endsWith('.datcl64');
+      const isImage = /\.dds(?:\.header)?$/.test(path);
+      if (!isTable && !isImage) continue;
+      (path.includes(traditionalFolder) ? traditional : available).add(path);
     }
   }
   const pairs = [];
   let unmatched = 0;
-  for (const path of [...japanese].sort()) {
-    const source = path.replace(localeFolder, '$1traditional chinese');
-    const isTable = path.endsWith('.datcl64');
-    const previousImage = path.replace(/\.header$/, '');
-    const translatedImage = source.replace(/\.header$/, '');
-    const imageHasMatchingParts = japanese.has(previousImage) && traditional.has(translatedImage) &&
-      japanese.has(`${previousImage}.header`) === traditional.has(`${translatedImage}.header`);
-    if (!traditional.has(source) || (!isTable && !imageHasMatchingParts)) {
+  for (const source of [...traditional].sort()) {
+    const target = source.replace(traditionalFolder, '/');
+    const isTable = source.endsWith('.datcl64');
+    const sourceImage = source.replace(/\.header$/, '');
+    const targetImage = target.replace(/\.header$/, '');
+    if (!isTable) {
+      // Limit image coverage to assets already paired by the Japanese patch.
+      const japaneseImage = sourceImage.replace(traditionalFolder, '/japanese/');
+      if (!traditional.has(sourceImage) || !available.has(japaneseImage) ||
+          traditional.has(`${sourceImage}.header`) !== available.has(`${japaneseImage}.header`)) continue;
+    }
+    const completeImage = available.has(targetImage) &&
+      traditional.has(`${sourceImage}.header`) === available.has(`${targetImage}.header`);
+    if (!available.has(target) || (!isTable && !completeImage)) {
       unmatched++;
       continue;
     }
-    pairs.push({ target: path, source, isTable });
+    pairs.push({ target, source, isTable });
   }
   if (!pairs.some(pair => pair.isTable) || descriptions.size === 0) {
-    throw new Error('找不到可配對的 Mac 語系文字表或共用說明檔');
+    throw new Error('找不到可配對的 Mac 英文與繁中資料表或共用說明檔');
   }
   return { pairs, descriptions: [...descriptions].sort(), unmatched };
 }
 
-function locateAssets(index, paths) {
+function locateAssets(index, paths, required = true) {
   const wanted = new Map(paths.map(path => [murmurPath(path), path]));
   const locations = new Map();
   for (let cursor = 0; cursor < index.files.length && wanted.size > 0; cursor += 20) {
@@ -515,15 +522,31 @@ function locateAssets(index, paths) {
       throw new Error(`Invalid indexed asset range for ${path}`);
     }
   }
-  if (wanted.size > 0) throw new Error(`這個版本缺少必要資源 ${[...wanted.values()].join(', ')}`);
+  if (required && wanted.size > 0) throw new Error(`這個版本缺少必要資源 ${[...wanted.values()].join(', ')}`);
   return locations;
 }
 
-function planArchive(path, prepareChanges) {
+function hasLegacyJapaneseRedirect(index) {
+  // Older versions redirected these common tables to the exact Traditional Chinese index range.
+  const paths = ['baseitemtypes', 'passiveskills'].map(name =>
+    ['', 'japanese/', 'traditional chinese/'].map(locale => `data/balance/${locale}${name}.datcl64`));
+  const locations = locateAssets(index, paths.flat(), false);
+  return paths.some(group => {
+    const offsets = group.map(path => locations.get(path));
+    if (offsets.includes(undefined)) return false;
+    const [english, japanese, traditional] = offsets.map(offset => index.files.subarray(offset + 8, offset + 20));
+    return japanese.equals(traditional) && !english.equals(traditional);
+  });
+}
+
+function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
   return withArchive(path, revision => {
     const index = loadIndex();
     const digest = storedDigest(index.indexRecord).toString('hex');
     const rootDigest = storedDigest(index.root).toString('hex');
+    if (rejectLegacyPatch && hasLegacyJapaneseRedirect(index)) {
+      throw new Error('偵測到舊版日文覆蓋，但缺少可驗證的還原紀錄。請用官方啟動器修復原始 GGPK 後再套用。');
+    }
     const { pairs, descriptions, unmatched } = localizedPaths(index);
     const locations = locateAssets(index, [...pairs.flatMap(({ source, target }) => [source, target]), ...descriptions]);
     const chunkSize = readPack(60, index.indexRecord.dataOffset).readUInt32LE(40);
@@ -598,7 +621,7 @@ function planArchive(path, prepareChanges) {
         const start = index.files.readUInt32LE(cursor + 12);
         const end = start + index.files.readUInt32LE(cursor + 16);
         const asset = payload.subarray(start, end);
-        const { data, statistics } = putTraditionalChineseInSegment(asset, description, japaneseSlot);
+        const { data, statistics } = putTraditionalChineseInSegment(asset, description);
         localized += statistics.withTraditional;
         fallback += statistics.fallback;
         if (statistics.changed === 0) {
@@ -800,7 +823,7 @@ function matchesSnapshot(entry, snapshot) {
 
 function storeReceipt(backup, build, locale, original, localizedPath, localized) {
   const receipt = {
-    format: 1, build, locale, created: Date.now(),
+    format: 2, build, locale, created: Date.now(),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -830,7 +853,7 @@ function findReceipt(directory, build, entry) {
         return snapshot?.name === expectedName && /^[a-f0-9]{64}$/.test(snapshot.digest) &&
           /^[a-f0-9]{64}$/.test(snapshot.rootDigest) && /^[0-9]+$/.test(snapshot.size);
       }
-      if (receipt?.format !== 1 || receipt.build !== build || !localeCode.test(receipt.locale) ||
+      if (![1, 2].includes(receipt?.format) || receipt.build !== build || !localeCode.test(receipt.locale) ||
           !validSnapshot(receipt.original, backupName) || !validSnapshot(receipt.localized, `${backupName}.zh-Hant`)) continue;
       const original = matchesSnapshot(entry, receipt.original);
       const localized = matchesSnapshot(entry, receipt.localized);
@@ -1013,7 +1036,8 @@ function main(args) {
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);
 
-  if (mode === 'restore' || mode === 'play') {
+  let previousReceipt;
+  if (mode !== 'check') {
     const current = fingerprint(active);
     const found = findReceipt(directory, build, current);
     if (mode === 'restore' && !found) {
@@ -1026,43 +1050,55 @@ function main(args) {
       if (launch) launchGame(directory, receipt.locale, false);
       return;
     }
-    if (found) {
+    previousReceipt = found?.receipt;
+    if (found?.receipt.format === 2) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
         removeSupersededBackups(directory, found.receipt.original.name);
         console.log('已換上這個版本先前驗證的繁中 GGPK。');
-        if (launch) launchGame(directory, 'ja-JP', true);
+        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
         return;
       }
       if (found.localized) {
         removeSupersededBackups(directory, found.receipt.original.name);
         console.log('目前的 GGPK 已是這個版本的繁中版。');
-        if (launch) launchGame(directory, 'ja-JP', true);
+        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
         return;
       }
+    }
+    if (found?.localized) {
+      const { receipt } = found;
+      if (!revisionAt(join(directory, receipt.original.name))) {
+        throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
+      }
+      switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
     }
   }
 
   console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
-  const plan = planArchive(active, mode !== 'check');
+  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
+  if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
+    throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
+  }
   unchanged(active, plan.revision);
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
-  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個日文資源在這版找不到完整繁中配對。`);
+  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的英文配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {
-    console.log(`Japanese 已套用繁中。已驗證 ${coverage}`);
-    if (mode === 'play' && launch) launchGame(directory, 'ja-JP', true);
+    console.log(`英文語系已套用繁中。已驗證 ${coverage}`);
+    if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
     return;
   }
   if (mode === 'check') {
-    console.log(`待重導 ${plan.redirects} 個日文資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
+    console.log(`已驗證 ${coverage}`);
+    console.log(`待重導 ${plan.redirects} 個英文資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
     return;
   }
-  const digest = applyChanges(directory, active, build, plan, readOriginalLanguage(directory));
-  console.log(`繁中已套用到 Japanese。已驗證 ${coverage}`);
+  const digest = applyChanges(directory, active, build, plan, previousReceipt?.locale ?? readOriginalLanguage(directory));
+  console.log(`繁中已套用到英文語系。已驗證 ${coverage}`);
   if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
   console.log(`新版索引 SHA-256 ${digest}`);
-  if (mode === 'play' && launch) launchGame(directory, 'ja-JP', true);
+  if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
 }
 
 try {
