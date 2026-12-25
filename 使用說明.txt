@@ -4,6 +4,23 @@ PoE 2 一鍵繁中
 
 使用前請閱讀「免責聲明.md」及其中連結的 GGG 使用條款。
 
+試用版：保留英文物品過濾表
+
+這是 fork 上的試用版，用來測試漢化後物品過濾器無法載入的問題。套用時不會把英文的 baseitemtypes（物品基礎類型）、itemclasses（物品種類）和 mods（詞綴）資料表換成繁中。其餘可配對的繁中資料表、配對圖片，以及共用 .csd 裡的繁中詞綴說明仍會套用。因此物品基礎名稱、物品種類和詞綴名稱可能顯示英文，其他介面仍是繁中。
+
+請先還原目前的繁中，再套用此試用版。若已套用上一份試用版，也請先還原，因為上一份仍可能把英文 mods 表換成繁中：
+
+1. 關閉遊戲和官方啟動器，雙擊目前這份已套用工具資料夾裡的「還原並啟動.command」，還原套用前的 Content.ggpk。
+2. 看到啟動器的 Launch 後關閉啟動器，不用進遊戲。
+3. 下載並解壓縮此 fork 的新試用 ZIP，雙擊試用資料夾裡的「繁中遊玩.command」。
+
+若目前的 Content.ggpk，或先前保存的繁中副本，仍把上述三張英文表其中任何一張重導成繁中，且工具找得到還原備份，試用版會先還原再重套。找不到可用備份時會停止，請先還原或用官方啟動器修復遊戲檔。已套用上一份試用版的人，基礎表可能已是英文，但 mods 仍是繁中，因此不會沿用那份舊的繁中 GGPK。此試用尚未在遊戲內驗證過濾器能否載入。
+
+下載網址：
+https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial.2/PoE2-Mac-ZhHant.zip
+
+請勿用官方 v1.0.3 的「更新工具.command」覆蓋此試用資料夾。
+
 舊版升級請先還原
 
 如果目前還在用舊版的日文覆蓋，請先用舊版工具還原，再升級。
@@ -13,7 +30,7 @@ PoE 2 一鍵繁中
 3. 依目前版本更新工具。
    - v1.0.2 玩家請雙擊「更新工具.command」。
    - v1.0.1 或更早版本的玩家請從下方網址下載新版 ZIP 並完整解壓縮。
-     https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest
+     https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial.2/PoE2-Mac-ZhHant.zip
    - 如果已經下載並解壓縮新版 ZIP，請直接到第 4 步。
 4. 雙擊新版資料夾裡的「繁中遊玩.command」，將繁中套用到英文語系並啟動遊戲。
 
@@ -23,7 +40,7 @@ PoE 2 一鍵繁中
 2. 解壓縮整個 ZIP，保留資料夾內的所有檔案和子資料夾。
 3. 雙擊「繁中遊玩.command」。若啟動器顯示 Launch，按下即可進入遊戲。
 
-自 v1.0.3 起，工具會把可配對的官方繁中資料表和詞綴說明套用到英文語系。圖片沿用舊版已配對的圖片組，且須有完整的英文配對。已實測用英文名稱「Goldrim Felt Cap」搜尋遊戲內市集，結果顯示繁中物品名稱與詞綴。
+此試用版會把可配對的官方繁中資料表和詞綴說明套用到英文語系，但保留英文的物品基礎類型表、物品種類表與詞綴表。圖片沿用舊版已配對的圖片組，且須有完整的英文配對。物品基礎名稱、物品種類和詞綴名稱可能顯示英文。
 
 還原與遊戲更新
 
@@ -31,10 +48,10 @@ PoE 2 一鍵繁中
 
 第一次開啟：從瀏覽器下載的檔案，第一次雙擊會被 macOS 擋下。請到「系統設定 → 隱私權與安全性」按「強制打開」。只需要對第一個打開的檔案做一次：工具啟動時會解除同一包內附程式（另一個啟動檔、更新工具、runtime/node、lib/ggpk-fileops）的下載隔離標記，其餘不必再各自核准。
 
-之後要更新工具時，若已套用繁中，請先按上方步驟還原並關閉啟動器。雙擊「更新工具.command」即可從 GitHub Releases 下載最新版並就地更新，不必再強制打開。只有更新工具會連網，「繁中遊玩」與「還原並啟動」不連網。更新只會覆蓋工具自己的檔案，不會刪除資料夾內的其他檔案。
+之後要更新工具時，若已套用繁中，請先按上方步驟還原並關閉啟動器。此試用資料夾裡的「更新工具.command」只會下載此 fork 的試用 ZIP，不必再強制打開。只有更新工具會連網，「繁中遊玩」與「還原並啟動」不連網。更新只會覆蓋工具自己的檔案，不會刪除資料夾內的其他檔案。
 
 連第一次都不必強制打開：在「終端機」貼上下面這行指令（會下載到「下載項目」並開啟資料夾）：
 
-cd ~/Downloads && curl -fLO https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest/download/PoE2-Mac-ZhHant.zip && unzip -oq PoE2-Mac-ZhHant.zip && open PoE2-一鍵繁中
+cd ~/Downloads && curl -fLO https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial.2/PoE2-Mac-ZhHant.zip && unzip -oq PoE2-Mac-ZhHant.zip && open PoE2-一鍵繁中
 
 備份位於遊戲目錄 ~/Library/Application Support/Path of Exile 2/。工具只保留目前使用中的那一組備份。「繁中遊玩」確認這組備份完整後，會自動清除先前留下的舊備份。想另外留存的備份請先搬到別的資料夾。
