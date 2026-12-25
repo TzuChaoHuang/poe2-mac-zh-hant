@@ -27,8 +27,8 @@ const stableStringIds = new Set([
   'activeskills', 'ascendancy', 'quest', 'questtrackergroup', 'mappins',
   'completionnotifications', 'worldareas', 'endgamemapobjectives',
 ].map(name => name + '.datcl64'));
-// Item filters match English BaseType and Class strings. Keep those two English tables.
-const englishFilterTables = new Set(['baseitemtypes.datcl64', 'itemclasses.datcl64']);
+// Item filters match English BaseType, Class, and affix names. Keep those English tables.
+const englishFilterTables = new Set(['baseitemtypes.datcl64', 'itemclasses.datcl64', 'mods.datcl64']);
 const questRowKeys = new Map([
   ['queststates.datcl64', [[0, 20]]], // Quest reference and state order.
   ['endgamemaps.datcl64', [[0, 16]]], // Unique WorldAreas reference.
@@ -1053,7 +1053,7 @@ function main(args) {
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中（試用：保留英文物品基礎類型與種類表）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+      console.log('PoE 2 一鍵繁中（試用：保留英文物品基礎類型、種類與詞綴表）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
@@ -1143,7 +1143,7 @@ function main(args) {
   }
   unchanged(active, plan.revision);
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
-  console.log('此試用版保留英文的物品基礎類型表與物品種類表，物品名稱與種類可能顯示英文。');
+  console.log('此試用版保留英文的物品基礎類型表、物品種類表與詞綴表，物品名稱、種類與詞綴可能顯示英文。');
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
   if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的英文配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {

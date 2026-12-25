@@ -5,7 +5,7 @@
 # POE2_ZH_UPDATE_URL 可覆寫下載網址（僅供測試）。
 
 script_dir=${0:A:h}
-update_url=${POE2_ZH_UPDATE_URL:-https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial/PoE2-Mac-ZhHant.zip}
+update_url=${POE2_ZH_UPDATE_URL:-https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial.2/PoE2-Mac-ZhHant.zip}
 
 work_dir=''
 staged_files=()

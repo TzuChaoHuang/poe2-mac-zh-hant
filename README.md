@@ -4,17 +4,17 @@
 
 ## 試用版：保留英文物品過濾表
 
-這是 fork 上的試用版，用來測試漢化後物品過濾器無法載入的問題。套用時**不會**把英文的 `baseitemtypes`（物品基礎類型）和 `itemclasses`（物品種類）資料表換成繁中。其餘可配對的繁中資料表、圖片和詞綴說明仍會套用。因此物品名稱和種類可能顯示英文，其他介面仍是繁中。
+這是 fork 上的試用版，用來測試漢化後物品過濾器無法載入的問題。套用時**不會**把英文的 `baseitemtypes`（物品基礎類型）、`itemclasses`（物品種類）和 `mods`（詞綴）資料表換成繁中。其餘可配對的繁中資料表、配對圖片，以及共用 `.csd` 裡的繁中詞綴說明仍會套用。因此物品基礎名稱、物品種類和詞綴名稱可能顯示英文，其他介面仍是繁中。
 
-請先還原目前的繁中，再套用此試用版：
+請先還原目前的繁中，再套用此試用版。若已套用上一份試用版，也請先還原，因為上一份仍可能把英文 `mods` 表換成繁中：
 
 1. 關閉遊戲和官方啟動器，雙擊**目前這份已套用工具**資料夾裡的 **還原並啟動.command**，還原套用前的 `Content.ggpk`。
 2. 看到啟動器的 **Launch** 後關閉啟動器，不用進遊戲。
-3. 下載並解壓縮此 fork 的試用 ZIP，雙擊試用資料夾裡的 **繁中遊玩.command**。
+3. 下載並解壓縮此 fork 的新試用 ZIP，雙擊試用資料夾裡的 **繁中遊玩.command**。
 
-若目前仍是舊版繁中、且工具找得到還原備份，試用版會先還原再重套，避免沿用先前已把上述兩張表改成繁中的 `Content.ggpk`。找不到備份時會停止，請先還原或用官方啟動器修復遊戲檔。此試用尚未在遊戲內驗證過濾器能否載入。
+若目前的 `Content.ggpk`，或先前保存的繁中副本，仍把上述三張英文表其中任何一張重導成繁中，且工具找得到還原備份，試用版會先還原再重套。找不到可用備份時會停止，請先還原或用官方啟動器修復遊戲檔。已套用上一份試用版的人，基礎表可能已是英文，但 `mods` 仍是繁中，因此不會沿用那份舊的繁中 GGPK。此試用尚未在遊戲內驗證過濾器能否載入。
 
-下載：[GitHub Releases](https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases) 的試用預發行版 `PoE2-Mac-ZhHant.zip`。請勿用官方 v1.0.3 的 **更新工具.command** 覆蓋此試用資料夾。
+下載：[v1.0.3-filter-trial.2](https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/tag/v1.0.3-filter-trial.2) 的 `PoE2-Mac-ZhHant.zip`。請勿用官方 v1.0.3 的 **更新工具.command** 覆蓋此試用資料夾。
 
 ## 下載與使用
 
@@ -38,7 +38,7 @@
 2. 到此 fork 的 [GitHub Releases](https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases) 下載試用版 `PoE2-Mac-ZhHant.zip`，解壓縮後保留整個資料夾。
 3. 雙擊 **繁中遊玩.command**。若啟動器顯示 **Launch**，按下即可進入遊戲。
 
-此試用版會把可配對的官方繁中資料表和詞綴說明套用到英文語系，但保留英文的物品基礎類型表與物品種類表。圖片沿用舊版已配對的圖片組，且須有完整的英文配對。物品名稱與種類可能顯示英文。
+此試用版會把可配對的官方繁中資料表和詞綴說明套用到英文語系，但保留英文的物品基礎類型表、物品種類表與詞綴表。圖片沿用舊版已配對的圖片組，且須有完整的英文配對。物品基礎名稱、物品種類和詞綴名稱可能顯示英文。
 
 ### 還原與遊戲更新
 
@@ -51,7 +51,7 @@
 **免強制打開的安裝方式：** 在「終端機」貼上下面這行指令。
 
 ```sh
-cd ~/Downloads && curl -fLO https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial/PoE2-Mac-ZhHant.zip && unzip -oq PoE2-Mac-ZhHant.zip && open PoE2-一鍵繁中
+cd ~/Downloads && curl -fLO https://github.com/TzuChaoHuang/poe2-mac-zh-hant/releases/download/v1.0.3-filter-trial.2/PoE2-Mac-ZhHant.zip && unzip -oq PoE2-Mac-ZhHant.zip && open PoE2-一鍵繁中
 ```
 
 ## 原始碼與授權
