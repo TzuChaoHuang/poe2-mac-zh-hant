@@ -27,6 +27,8 @@ const stableStringIds = new Set([
   'activeskills', 'ascendancy', 'quest', 'questtrackergroup', 'mappins',
   'completionnotifications', 'worldareas', 'endgamemapobjectives',
 ].map(name => name + '.datcl64'));
+// Item filters match English BaseType and Class strings. Keep those two English tables.
+const englishFilterTables = new Set(['baseitemtypes.datcl64', 'itemclasses.datcl64']);
 const questRowKeys = new Map([
   ['queststates.datcl64', [[0, 20]]], // Quest reference and state order.
   ['endgamemaps.datcl64', [[0, 16]]], // Unique WorldAreas reference.
@@ -484,6 +486,7 @@ function localizedPaths(index) {
   for (const source of [...traditional].sort()) {
     const target = source.replace(traditionalFolder, '/');
     const isTable = source.endsWith('.datcl64');
+    if (isTable && englishFilterTables.has(basename(source))) continue;
     const sourceImage = source.replace(/\.header$/, '');
     const targetImage = target.replace(/\.header$/, '');
     if (!isTable) {
@@ -537,6 +540,41 @@ function hasLegacyJapaneseRedirect(index) {
     const [english, japanese, traditional] = offsets.map(offset => index.files.subarray(offset + 8, offset + 20));
     return japanese.equals(traditional) && !english.equals(traditional);
   });
+}
+
+function redirectedEnglishFilterTables(index) {
+  const traditional = [];
+  const available = new Set();
+  for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
+    const start = index.directories.readUInt32LE(cursor + 8);
+    const size = index.directories.readUInt32LE(cursor + 12);
+    if (start + size > index.paths.length) throw new Error('Invalid GGPK path table range');
+    for (const name of parsePaths(index.paths.subarray(start, start + size))) {
+      const path = name.toLowerCase();
+      if (!path.startsWith('data/') || !path.endsWith('.datcl64')) continue;
+      if (!englishFilterTables.has(basename(path))) continue;
+      if (path.includes(traditionalFolder)) traditional.push(path);
+      else available.add(path);
+    }
+  }
+  const pairs = [];
+  for (const source of traditional.sort()) {
+    const target = source.replace(traditionalFolder, '/');
+    if (available.has(target)) pairs.push({ source, target });
+  }
+  if (pairs.length === 0) return [];
+  const locations = locateAssets(index, pairs.flatMap(({ source, target }) => [source, target]), false);
+  return pairs.filter(({ source, target }) => {
+    const sourceOffset = locations.get(source);
+    const targetOffset = locations.get(target);
+    if (sourceOffset === undefined || targetOffset === undefined) return false;
+    return index.files.subarray(targetOffset + 8, targetOffset + 20)
+      .equals(index.files.subarray(sourceOffset + 8, sourceOffset + 20));
+  }).map(({ target }) => target);
+}
+
+function archiveRedirectedEnglishFilterTables(path) {
+  return withArchive(path, () => redirectedEnglishFilterTables(loadIndex()));
 }
 
 function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
@@ -951,7 +989,8 @@ function applyChanges(directory, active, build, plan, originalLocale) {
     if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
-        verified.skipped.join('\n') !== plan.skipped.join('\n')) {
+        verified.skipped.join('\n') !== plan.skipped.join('\n') ||
+        archiveRedirectedEnglishFilterTables(staged).length > 0) {
       throw new Error('工作副本的讀回驗證失敗');
     }
     if (readBuild(directory) !== build) throw new Error('處理期間 PoE 2 的版本有變動，請更新完再執行');
@@ -1014,7 +1053,7 @@ function main(args) {
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+      console.log('PoE 2 一鍵繁中（試用：保留英文物品基礎類型與種類表）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
@@ -1037,9 +1076,11 @@ function main(args) {
   if (mode !== 'check') assertGameClosed(directory);
 
   let previousReceipt;
+  let current;
+  let found;
   if (mode !== 'check') {
-    const current = fingerprint(active);
-    const found = findReceipt(directory, build, current);
+    current = fingerprint(active);
+    found = findReceipt(directory, build, current);
     if (mode === 'restore' && !found) {
       throw new Error('找不到符合目前版本與 GGPK 的套用紀錄。要更新遊戲，請直接開啟官方 App。');
     }
@@ -1051,13 +1092,29 @@ function main(args) {
       return;
     }
     previousReceipt = found?.receipt;
+    const leftoverFilterTables = archiveRedirectedEnglishFilterTables(active);
+    if (leftoverFilterTables.length > 0) {
+      if (found?.localized && revisionAt(join(directory, found.receipt.original.name))) {
+        console.log('偵測到先前繁中套用仍重導物品過濾用的英文資料表，先還原再套用此試用版。');
+        switchSnapshot(directory, active, build, current, found.receipt.localized, found.receipt.original);
+        current = fingerprint(active);
+        found = findReceipt(directory, build, current);
+        previousReceipt = found?.receipt;
+      } else {
+        throw new Error('目前的 GGPK 仍把物品過濾用的資料表改成繁中，但找不到可還原的備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
+      }
+    }
     if (found?.receipt.format === 2) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
-        switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
-        removeSupersededBackups(directory, found.receipt.original.name);
-        console.log('已換上這個版本先前驗證的繁中 GGPK。');
-        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
-        return;
+        const localizedPath = join(directory, found.receipt.localized.name);
+        if (archiveRedirectedEnglishFilterTables(localizedPath).length === 0) {
+          switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
+          removeSupersededBackups(directory, found.receipt.original.name);
+          console.log('已換上這個版本先前驗證的繁中 GGPK。');
+          if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+          return;
+        }
+        console.log('先前保存的繁中 GGPK 仍重導物品過濾用的資料表，改為重新套用此試用版。');
       }
       if (found.localized) {
         removeSupersededBackups(directory, found.receipt.original.name);
@@ -1076,12 +1133,17 @@ function main(args) {
   }
 
   console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
+  const leftoverBeforePlan = archiveRedirectedEnglishFilterTables(active);
+  if (leftoverBeforePlan.length > 0) {
+    throw new Error(`目前的 GGPK 仍把物品過濾用的資料表改成繁中：${leftoverBeforePlan.join(', ')}。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。`);
+  }
   const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
   if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
   unchanged(active, plan.revision);
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
+  console.log('此試用版保留英文的物品基礎類型表與物品種類表，物品名稱與種類可能顯示英文。');
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
   if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的英文配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {
@@ -1095,6 +1157,9 @@ function main(args) {
     return;
   }
   const digest = applyChanges(directory, active, build, plan, previousReceipt?.locale ?? readOriginalLanguage(directory));
+  if (archiveRedirectedEnglishFilterTables(active).length > 0) {
+    throw new Error('套用後物品過濾用的英文資料表仍被重導。請先執行「還原並啟動.command」。');
+  }
   console.log(`繁中已套用到英文語系。已驗證 ${coverage}`);
   if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
   console.log(`新版索引 SHA-256 ${digest}`);
